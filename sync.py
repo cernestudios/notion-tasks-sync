@@ -2,6 +2,9 @@ import requests
 import json
 import os
 import sys
+import time
+import httplib2
+import google_auth_httplib2
 from datetime import datetime, timedelta
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -17,6 +20,60 @@ NOTION_DATE_PROPERTY = os.getenv('NOTION_DATE_PROPERTY', 'Date')
 
 # Titles that must NEVER be written back into Notion (data-loss guard)
 BLANK_TITLE_SENTINELS = {'', 'untitled event', 'untitled'}
+
+
+class SyncError(RuntimeError):
+    """Stop reconciliation when a source snapshot or write is not trustworthy."""
+
+
+def notion_request(method, url, *, retry_safe=False, **kwargs):
+    """Bound waits; retry only reads and idempotent updates, never page creation."""
+    attempts = 4 if retry_safe else 1
+    for attempt in range(attempts):
+        response = None
+        try:
+            response = requests.request(method, url, timeout=(10, 30), **kwargs)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == attempts - 1:
+                raise SyncError("Notion connection failed after bounded attempts") from exc
+        else:
+            if response.status_code not in {429, 500, 502, 503, 504}:
+                if not 200 <= response.status_code < 300:
+                    raise SyncError(f"Notion request failed: HTTP {response.status_code}")
+                return response
+            if attempt == attempts - 1:
+                raise SyncError(f"Notion request failed: HTTP {response.status_code}")
+        try:
+            retry_after = float(response.headers.get("Retry-After", 0)) if response is not None else 0
+        except (TypeError, ValueError):
+            retry_after = 0
+        # Honour longer server cooldowns by failing this run, not retrying early.
+        if retry_after > 60:
+            raise SyncError("Notion requested a cooldown longer than this run permits")
+        delay = max(retry_after, 2 ** attempt)
+        print(f"Retrying Notion request in {delay:g}s", flush=True)
+        time.sleep(delay)
+
+
+def list_calendar_events(service):
+    """Read the entire calendar before allowing any reconciliation."""
+    events = []
+    token = None
+    seen = set()
+    while True:
+        params = {"calendarId": CALENDAR_ID, "maxResults": 2500}
+        if token:
+            params["pageToken"] = token
+        data = service.events().list(**params).execute(num_retries=3)
+        if not isinstance(data, dict) or not isinstance(data.get("items", []), list):
+            raise SyncError("Invalid Calendar snapshot")
+        events.extend(data.get("items", []))
+        token = data.get("nextPageToken")
+        if not token:
+            return events
+        if token in seen:
+            raise SyncError("Repeated Calendar pagination cursor")
+        seen.add(token)
 
 
 def title_is_blank(title):
@@ -98,7 +155,10 @@ def get_google_calendar_service():
             credentials_info,
             scopes=['https://www.googleapis.com/auth/calendar']
         )
-        return build('calendar', 'v3', credentials=credentials)
+        http = google_auth_httplib2.AuthorizedHttp(
+            credentials, http=httplib2.Http(timeout=30)
+        )
+        return build('calendar', 'v3', http=http, cache_discovery=False)
     except Exception as e:
         raise RuntimeError(f"Failed to initialize Google Calendar client: {e}")
 
@@ -114,6 +174,7 @@ def get_notion_items():
     all_items = []
     next_cursor = None
     page_count = 0
+    seen_cursors = set()
 
     while True:
         page_count += 1
@@ -121,28 +182,29 @@ def get_notion_items():
         if next_cursor:
             request_body['start_cursor'] = next_cursor
 
-        response = requests.post(
-            f'https://api.notion.com/v1/databases/{NOTION_DB_ID}/query',
+        response = notion_request(
+            'POST', f'https://api.notion.com/v1/databases/{NOTION_DB_ID}/query',
+            retry_safe=True,
             headers=headers,
             json=request_body
         )
 
-        if response.status_code != 200:
-            print(f"❌ Error fetching Notion data: {response.status_code}")
-            print(response.text)
-            if page_count == 1:
-                return []
-            break
-
         data = response.json()
-        page_items = data.get('results', [])
+        if not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('has_more'), bool):
+            raise SyncError("Invalid Notion snapshot")
+        page_items = data['results']
+        if any(not isinstance(item, dict) or not item.get('id') for item in page_items):
+            raise SyncError("Invalid Notion item")
         all_items.extend(page_items)
 
         has_more = data.get('has_more', False)
         next_cursor = data.get('next_cursor')
 
-        if not has_more or not next_cursor:
+        if not has_more:
             break
+        if not next_cursor or next_cursor in seen_cursors:
+            raise SyncError("Invalid Notion pagination cursor")
+        seen_cursors.add(next_cursor)
 
         print(f"📄 Fetched page {page_count} ({len(page_items)} items)...")
 
@@ -180,8 +242,10 @@ def update_notion_page(page_id, title, start_date, end_date=None):
 
     data = {'properties': properties}
 
-    response = requests.patch(
+    response = notion_request(
+        'PATCH',
         f'https://api.notion.com/v1/pages/{page_id}',
+        retry_safe=True,
         headers=headers,
         json=data
     )
@@ -212,8 +276,8 @@ def create_notion_page(title, start_date, end_date=None, gcal_event_id=None):
         }
     }
 
-    response = requests.post(
-        'https://api.notion.com/v1/pages',
+    response = notion_request(
+        'POST', 'https://api.notion.com/v1/pages',
         headers=headers,
         json=data
     )
@@ -232,8 +296,10 @@ def delete_notion_page(page_id):
     }
 
     data = {'archived': True}
-    response = requests.patch(
+    response = notion_request(
+        'PATCH',
         f'https://api.notion.com/v1/pages/{page_id}',
+        retry_safe=True,
         headers=headers,
         json=data
     )
@@ -356,6 +422,15 @@ def sync_notion_to_calendar(service, notion_items, notion_ids):
     skipped_count = 0
     deleted_count = 0
 
+    # Snapshot retrieval must finish before any writes or deletions.
+    gcal_events = list_calendar_events(service)
+    calendar_by_notion = {}
+    for existing_event in gcal_events:
+        linked_id = existing_event.get('extendedProperties', {}).get('private', {}).get('notion_id')
+        if linked_id:
+            calendar_by_notion.setdefault(linked_id, []).append(existing_event)
+    errors = 0
+
     for item in notion_items:
         try:
             event = notion_to_calendar_event(item)
@@ -367,10 +442,7 @@ def sync_notion_to_calendar(service, notion_items, notion_ids):
             notion_id = item['id']
             event['extendedProperties'] = {'private': {'notion_id': notion_id}}
 
-            existing = service.events().list(
-                calendarId=CALENDAR_ID,
-                privateExtendedProperty=f"notion_id={notion_id}"
-            ).execute().get('items', [])
+            existing = calendar_by_notion.get(notion_id, [])
 
             if existing:
                 existing_event = existing[0]
@@ -407,16 +479,16 @@ def sync_notion_to_calendar(service, notion_items, notion_ids):
 
         except Exception as e:
             print(f"❌ Error syncing item to calendar: {e}")
+            errors += 1
             continue
+
+    if errors:
+        raise SyncError(f"{errors} Calendar item writes failed; deletion phase skipped")
 
     # --- DELETE EVENTS NO LONGER IN NOTION ---
     try:
         print("🔍 Checking for calendar events to delete...")
 
-        gcal_events = service.events().list(
-            calendarId=CALENDAR_ID,
-            maxResults=2500
-        ).execute().get('items', [])
 
         synced_events = []
         for event in gcal_events:
@@ -437,7 +509,7 @@ def sync_notion_to_calendar(service, notion_items, notion_ids):
                 deleted_count += 1
 
     except Exception as e:
-        print(f"❌ Error during calendar deletion sync: {e}")
+        raise SyncError("Calendar deletion phase failed") from e
 
     return created_count, updated_count, skipped_count, deleted_count
 
@@ -451,12 +523,9 @@ def sync_calendar_to_notion(service, notion_items):
     deleted_count = 0
 
     notion_map = {item['id']: item for item in notion_items}
+    gcal_events = list_calendar_events(service)
 
     try:
-        gcal_events = service.events().list(
-            calendarId=CALENDAR_ID,
-            maxResults=2500
-        ).execute().get('items', [])
 
         for gcal_event in gcal_events:
             extended_props = gcal_event.get('extendedProperties', {}).get('private', {})
@@ -537,7 +606,7 @@ def sync_calendar_to_notion(service, notion_items):
                     updated_count += 1
 
     except Exception as e:
-        print(f"❌ Error during calendar to Notion sync: {e}")
+        raise SyncError("Calendar to Notion phase failed") from e
 
     return created_count, updated_count, deleted_count
 
@@ -553,8 +622,7 @@ def main():
         service = get_google_calendar_service()
         print("🔗 Connected to Google Calendar")
     except Exception as e:
-        print(f"❌ Failed to connect to Google Calendar: {e}")
-        return
+        raise SyncError("Failed to initialize Google Calendar") from e
 
     # Calendar → Notion first, so real manual calendar edits win over older Notion values.
     notion_items = get_notion_items()
@@ -589,4 +657,8 @@ Calendar → Notion:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"::error::Sync failed ({type(exc).__name__}): {exc}", flush=True)
+        sys.exit(1)

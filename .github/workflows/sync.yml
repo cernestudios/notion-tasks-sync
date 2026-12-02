@@ -9,6 +9,7 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     concurrency:
       # One run at a time; new runs queue instead of cancelling in-progress (avoids "All jobs were cancelled")
       group: notion-gcal-sync
@@ -35,4 +36,4 @@ jobs:
           CALENDAR_ID: ${{ secrets.CALENDAR_ID }}
           NOTION_TITLE_PROPERTY: ${{ secrets.NOTION_TITLE_PROPERTY }}
           NOTION_DATE_PROPERTY: ${{ secrets.NOTION_DATE_PROPERTY }}
-        run: python sync.py
+        run: python -u sync.py
