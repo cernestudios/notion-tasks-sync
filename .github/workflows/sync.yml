@@ -2,6 +2,13 @@ name: Notion-Calendar Sync (Tasks)
 
 on:
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - 'sync.py'
+      - 'test_sync.py'
+      - 'requirements.txt'
+      - '.github/workflows/sync.yml'
   schedule:
     # Runs every 15 minutes at offset times to avoid the top of the hour (UTC).
     - cron: "7,22,37,52 * * * *"
@@ -28,7 +35,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run regression tests before live sync
+        run: python -m unittest -v test_sync
+
       - name: Run sync
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DB_ID: ${{ secrets.NOTION_DB_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          CALENDAR_ID: ${{ secrets.CALENDAR_ID }}
+          NOTION_TITLE_PROPERTY: ${{ secrets.NOTION_TITLE_PROPERTY }}
+          NOTION_DATE_PROPERTY: ${{ secrets.NOTION_DATE_PROPERTY }}
+        run: python -u sync.py
+
+      - name: Verify repeat sync after deployment
+        if: github.event_name == 'push'
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DB_ID: ${{ secrets.NOTION_DB_ID }}
