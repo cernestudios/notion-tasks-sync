@@ -92,11 +92,17 @@ export default {
     return new Response("Not found", { status: 404 });
   },
   async scheduled(_event, env) {
-    const token = await installationToken({
-      ...env,
-      GITHUB_APP_ID: "6053605",
-      GITHUB_INSTALLATION_ID: "188899434",
-    }, repositories);
+    let token;
+    try {
+      token = await installationToken({
+        ...env,
+        GITHUB_APP_ID: "6053605",
+        GITHUB_INSTALLATION_ID: "188899434",
+      }, repositories);
+    } catch (error) {
+      console.error(`Scheduler app authentication: ${error.name}: ${error.message}`);
+      throw error;
+    }
 
     // Dispatch every calendar independently; one failure cannot suppress the rest.
     const results = await Promise.allSettled(
