@@ -1,0 +1,11 @@
+name = "cerne-tasks-sync-scheduler"
+account_id = "7d424e4c310c05251b71c85c31d41fe6"
+main = "index.mjs"
+compatibility_date = "2026-11-17"
+preview_urls = false
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[observability]
+enabled = true
