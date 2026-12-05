@@ -18,7 +18,7 @@ async function appJWT(appId, pem) {
   if (pem.startsWith('"')) {
     try { pem = JSON.parse(pem); } catch { throw new Error('Signing key is not a valid quoted PEM string'); }
   }
-  pem = pem.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+  pem = pem.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n').trim();
   const match = pem.match(/^-----BEGIN (RSA )?PRIVATE KEY-----\s*([A-Za-z0-9+/=\s]+)\s*-----END (?:RSA )?PRIVATE KEY-----$/);
   if (!match) throw new Error('Signing key must contain the complete PEM contents, including BEGIN and END PRIVATE KEY lines');
   let der;
@@ -56,7 +56,6 @@ async function installationToken(env, repositories) {
   }
   return result.token;
 }
-
 
 const repositories = [
   "notion-tasks-sync",
@@ -125,3 +124,4 @@ export default {
     }
   },
 };
+
