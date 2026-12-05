@@ -65,3 +65,19 @@ test('complete scheduler authenticates once and dispatches all four calendars',a
   for(const repo of repos)assert.ok(calls.some(x=>x.url.includes('/'+repo+'/')));
 });
 
+for (const format of ['escaped','json','windows']) {
+  test(`copied PEM in ${format} format authenticates`, async () => {
+    const settings=env('pkcs1');
+    const original=settings.GITHUB_APP_PRIVATE_KEY;
+    settings.GITHUB_APP_PRIVATE_KEY=format==='escaped'?original.replace(/\n/g,'\\n'):format==='json'?JSON.stringify(original):original.replace(/\n/g,'\r\n');
+    globalThis.fetch=async()=>success();
+    assert.equal(await installationToken(settings,repos),'test-installation-token');
+  });
+}
+
+test('filenames and truncated PEM fail without logging key material',async () => {
+  globalThis.fetch=async()=>{throw new Error('must not fetch');};
+  await assert.rejects(installationToken({...env('pkcs1'),GITHUB_APP_PRIVATE_KEY:'C:/Downloads/private-key.pem'},repos),/complete PEM contents/);
+  await assert.rejects(installationToken({...env('pkcs1'),GITHUB_APP_PRIVATE_KEY:'-----BEGIN RSA PRIVATE KEY-----\nABC'},repos),/complete PEM contents/);
+});
+

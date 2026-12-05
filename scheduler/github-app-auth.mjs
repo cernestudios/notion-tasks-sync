@@ -14,7 +14,16 @@ function tlv(tag, bytes) {
 }
 
 async function appJWT(appId, pem) {
-  const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----/g, '').replace(/\s/g, '')), c => c.charCodeAt(0));
+  pem = String(pem).trim().replace(/^\uFEFF/, '');
+  if (pem.startsWith('"')) {
+    try { pem = JSON.parse(pem); } catch { throw new Error('Signing key is not a valid quoted PEM string'); }
+  }
+  pem = pem.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n').trim();
+  const match = pem.match(/^-----BEGIN (RSA )?PRIVATE KEY-----\s*([A-Za-z0-9+/=\s]+)\s*-----END (?:RSA )?PRIVATE KEY-----$/);
+  if (!match) throw new Error('Signing key must contain the complete PEM contents, including BEGIN and END PRIVATE KEY lines');
+  let der;
+  try { der = Uint8Array.from(atob(match[2].replace(/\s/g, '')), c => c.charCodeAt(0)); }
+  catch { throw new Error('Signing key PEM body is invalid base64'); }
   // GitHub downloads PKCS#1. WebCrypto imports PKCS#8; wrap without changing the key.
   const pkcs8 = pem.includes('BEGIN RSA PRIVATE KEY')
     ? tlv(0x30, new Uint8Array([2, 1, 0, 0x30, 0x0d, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1, 5, 0, ...tlv(4, der)]))
